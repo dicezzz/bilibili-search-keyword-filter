@@ -43,6 +43,22 @@ const script=fs.readFileSync(require('node:path').join(__dirname, '..', 'bilibil
     assert.deepEqual(await p.locator('h3:visible').allTextContents(), sample.slice(0,4));
   }
   console.log('OK: dynamic rendering, title edits, full-width, plus, word order, URL-only changes, pause/reset, empty keyword');
+  await p.route('https://api.bilibili.com/x/tag/archive/tags?*',r=>r.fulfill({json:{code:0,data:[{tag_name:'摄影'}]}}));
+  await p.evaluate(()=>{
+    const list=document.querySelector('.video-list');list.replaceChildren();
+    window.__pinia={searchTypeResponse:{searchTypeResponse:{result:[
+      {bvid:'BV1234567890',tag:'美术,ＡＩ绘画'},
+      {bvid:'BV1234567891',tag:'剪辑'}
+    ]}}};
+    history.pushState({},'', '?keyword=流窜ai');
+    for(const id of ['BV1234567890','BV1234567891','BV1234567892']){
+      const card=document.createElement('div');card.className='col_3';
+      card.innerHTML='<div class="bili-video-card"><a href="https://www.bilibili.com/video/'+id+'/"><h3 class="bili-video-card__info--tit">我的新工具</h3></a></div>';
+      list.append(card);
+    }
+  });
+  await p.waitForFunction(()=>document.querySelectorAll('[data-bili-keyword-hidden]').length===2);
+  assert.match(await p.locator('.col_3:visible a').getAttribute('href'),/BV1234567890/);
  }finally{await b.close()}
 })();
 

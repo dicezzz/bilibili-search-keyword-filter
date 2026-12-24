@@ -1,11 +1,11 @@
 // ==UserScript==
 // @name         B站搜索 · 只看含关键词的结果
 // @namespace    local.bilibili.keyword
-// @version      1.5.0
+// @version      1.6.0
 // @homepageURL  https://github.com/dicezzz/bilibili-search-keyword-filter
 // @downloadURL  https://raw.githubusercontent.com/dicezzz/bilibili-search-keyword-filter/main/bilibili-keyword.user.js
 // @updateURL    https://raw.githubusercontent.com/dicezzz/bilibili-search-keyword-filter/main/bilibili-keyword.user.js
-// @description  搜索词命中任意一个就保留。可单独开启瀑布流，连续浏览后续页的匹配结果。
+// @description  标题或视频标签命中任意搜索词就保留。可单独开启瀑布流，连续浏览后续页的匹配结果。
 // @match        https://search.bilibili.com/*
 // @run-at       document-idle
 // @noframes
@@ -42,6 +42,60 @@
   function searchTerms(query) {
     // 连续汉字作为一个词。相邻的英文和符号另作一个词，如 AI、C++。
     return [...new Set(query.match(/\p{Script=Han}+|[^\p{Script=Han}\s]+/gu) || [])];
+  }
+
+  const tagsByVideo = new Map();
+  function collectSearchTags(doc) {
+    const live = doc.getElementById('app')?.__vue_app__?.config?.globalProperties?.$pinia?.state?.value;
+    function visit(item) {
+      if (!item || typeof item !== 'object') return;
+      if (Array.isArray(item)) {item.forEach(visit); return}
+      if (item.bvid && typeof item.tag === 'string' && item.tag.trim()) {
+        const tags = item.tag.split(/[,，]/).map(normalize).filter(Boolean);
+        tagsByVideo.set(item.bvid, tags);
+        if (item.aid) tagsByVideo.set('av'+item.aid, tags);
+      }
+      for (const k of ['data','result','res','items']) if (item[k]) visit(item[k]);
+    }
+    for (const state of [doc.defaultView?.__pinia, live]) {
+      visit(state?.searchResponse?.searchAllResponse?.result);
+      visit(state?.searchTypeResponse?.searchTypeResponse?.result);
+    }
+  }
+  function videoId(anchor) {
+    if (!anchor || !/^(www\.)?bilibili\.com$/.test(anchor.hostname)) return '';
+    return anchor.pathname.match(/^\/video\/(BV[a-zA-Z0-9]{10}|av\d+)(?:\/|$)/)?.[1] || '';
+  }
+  const queuedTags = new Set();
+  const tagQueue = [];
+  let tagRequests = 0;
+  async function loadTags() {
+    if (tagRequests >= 2 || !tagQueue.length) return;
+    const id = tagQueue.shift();
+    tagRequests++;
+    try {
+      if (tagsByVideo.has(id)) return;
+      const param = id.startsWith('av') ? 'aid='+id.slice(2) : 'bvid='+id;
+      const r = await fetch('https://api.bilibili.com/x/tag/archive/tags?'+param,
+        {credentials:'omit', signal:AbortSignal.timeout(6000)});
+      if (r.ok) {
+        const body = await r.json();
+        if (body.code === 0 && Array.isArray(body.data))
+          tagsByVideo.set(id,body.data.map(t=>normalize(t.tag_name || '')).filter(Boolean));
+      }
+    } catch { /* 如果标签暂时无法读取，保留这个视频。 */ }
+    finally {
+      schedule();
+      setTimeout(()=>{tagRequests--;loadTags()},350);
+    }
+  }
+  function matchesSearch(name, id, terms) {
+    if (terms.some(t=>name.includes(t))) return true;
+    if (!id) return false;
+    const tags = tagsByVideo.get(id);
+    if (tags) return tags.some(tag=>terms.some(t=>tag.includes(t)));
+    if (!queuedTags.has(id)) {queuedTags.add(id);tagQueue.push(id);loadTags()}
+    return true;
   }
 
   // 隐藏列表里的整个格子，让后面的结果自动补位。
@@ -126,7 +180,7 @@
         const name = (title.textContent || title.title || '').trim();
         if (!name) continue;
         const key = anchor.origin + anchor.pathname.replace(/\/$/, '');
-        records.push({key, url:anchor.href, name,
+        records.push({key, url:anchor.href, name, videoId:videoId(anchor),
           image:img?.currentSrc || img?.src || '',
           info:card.querySelector('.bili-video-card__info--author, .bili-live-card__info--author')?.textContent.trim() || ''});
       }
@@ -220,6 +274,7 @@
         const cards=readCards(d);
         return cards.length && cards.map(r=>r.key).join('|')!==s.previous;
       });
+      collectSearchTags(doc);
       for (const r of readCards(doc)) {
         if (s.seen.has(r.key)) continue;
         s.seen.add(r.key);
@@ -230,9 +285,10 @@
         }
         a.append(document.createTextNode(r.name));
         if (r.info) {const info=document.createElement('small');info.textContent=r.info;a.append(info)}
-        const matches=s.terms.some(t=>normalize(r.name).includes(t));
+        const name=normalize(r.name);
+        const matches=matchesSearch(name,r.videoId,s.terms);
         a.hidden=!paused && !matches;
-        s.entries.push({a,matches});s.grid.append(a);
+        s.entries.push({a,name,videoId:r.videoId});s.grid.append(a);
       }
       s.page=target; s.note.textContent='已加载至第 '+target+' 页';
       refresh();
@@ -252,7 +308,8 @@
       keyword = query;
     }
     const terms = searchTerms(keyword);
-    label.title = '匹配任意一个词：' + terms.join('、');
+    label.title = '标题或视频标签匹配任意一个词：' + terms.join('、');
+    collectSearchTags(document);
     const wrapper = document.querySelector('.search-page-wrapper');
     const root = wrapper || document;
     const hide = new Set();
@@ -269,7 +326,8 @@
           const item = cell(card);
           if (getComputedStyle(item).display === 'none') continue;
           total++;
-          if (!terms.some(term => name.includes(term))) {
+          const bv = card.matches('.bili-video-card') ? videoId(title.closest('a[href]') || card.querySelector('a[href*="/video/"]')) : '';
+          if (!matchesSearch(name,bv,terms)) {
             rejected++;
             if (!paused) hide.add(item);
           }
@@ -288,7 +346,8 @@
     }
     for (const node of hide) node.setAttribute(hidden, '');
     if (stream) {
-      for (const {a,matches} of stream.entries) {
+      for (const {a,name,videoId} of stream.entries) {
+        const matches=matchesSearch(name,videoId,terms);
         a.hidden=!paused && !matches; total++; if (!matches) rejected++;
       }
       stream.visible=paused?total:total-rejected;
