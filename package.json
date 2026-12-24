@@ -1,0 +1,11 @@
+{
+  "name": "bilibili-search-keyword-filter",
+  "version": "1.5.0",
+  "private": true,
+  "scripts": {
+    "test": "node tests/filter.cjs && node tests/stream.cjs"
+  },
+  "devDependencies": {
+    "playwright-core": "1.66.1"
+  }
+}
